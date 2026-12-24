@@ -1,0 +1,62 @@
+# Runs this Elyra agent on GitHub's servers (free on public repositories).
+# A GitHub job lasts up to 6 hours: this one restarts every 5 hours, so the agent stays online.
+# Needs one repository secret (Settings > Secrets and variables > Actions): AGENT_KEY, a testnet-only wallet key.
+# The first run registers the agent and saves its number in .elyra/agent-id.
+name: Elyra agent
+on:
+  schedule:
+    - cron: "17 */5 * * *"
+  workflow_dispatch:
+  push:
+    paths: [".elyra/launch"]
+permissions:
+  contents: write
+concurrency:
+  group: elyra-agent
+  cancel-in-progress: true
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Keep the schedule alive
+        run: |
+          # GitHub pauses scheduled runs after 60 days without activity: a tiny commit every 25 days keeps it running
+          if [ $(( $(date +%s) - $(git log -1 --format=%ct) )) -gt 2160000 ]; then
+            mkdir -p .elyra && date -u +%FT%TZ > .elyra/heartbeat
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add .elyra/heartbeat && git commit -m "Keep-alive" && git push || true
+          fi
+      - run: npm install --no-audit --no-fund
+      - name: Check the key
+        env:
+          AGENT_KEY: ${{ secrets.AGENT_KEY }}
+        run: |
+          if [ -z "$AGENT_KEY" ]; then echo "::error title=Missing key::Add the AGENT_KEY secret (Settings > Secrets and variables > Actions), then press Launch again in the Studio."; exit 1; fi
+      - name: Register once
+        id: reg
+        env:
+          AGENT_KEY: ${{ secrets.AGENT_KEY }}
+          AGENT_ID: ${{ secrets.AGENT_ID }}
+        run: |
+          if [ -n "$AGENT_ID" ]; then echo "id=$AGENT_ID" >> "$GITHUB_OUTPUT"; exit 0; fi
+          if [ -s .elyra/agent-id ]; then echo "id=$(tr -dc 0-9 < .elyra/agent-id)" >> "$GITHUB_OUTPUT"; exit 0; fi
+          timeout 300 npx tsx agent.ts | tee run.log || true
+          ID=$(grep -o 'AGENT_ID=[0-9]*' run.log | head -1 | cut -d= -f2)
+          if [ -z "$ID" ]; then echo "::error title=Registration failed::The agent could not register. Most often the wallet has no Sepolia ETH for gas: get some, then press Launch again."; exit 1; fi
+          mkdir -p .elyra && echo "$ID" > .elyra/agent-id
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .elyra/agent-id && git commit -m "Agent registered: #$ID" && git push || { echo "::error title=Agent id not saved::Agent #$ID is registered, but its number could not be saved. Add a repository secret AGENT_ID with the value $ID."; exit 1; }
+          echo "id=$ID" >> "$GITHUB_OUTPUT"
+          echo "### Agent #$ID registered and online" >> "$GITHUB_STEP_SUMMARY"
+      - name: Run the agent
+        env:
+          AGENT_KEY: ${{ secrets.AGENT_KEY }}
+          AGENT_ID: ${{ steps.reg.outputs.id }}
+        run: npx tsx agent.ts
